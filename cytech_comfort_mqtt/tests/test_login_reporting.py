@@ -67,6 +67,24 @@ class LoginReportingTests(unittest.TestCase):
         self.assertEqual(self.bridge.comfort_user_label(12), 'User 12')
         self.assertEqual(self.bridge.comfort_user_label(254), 'Engineer')
 
+    def test_arm_and_disarm_reports_use_user_name_in_ui_and_logs(self):
+        self.env['settings'].user_properties = {'11': 'Alex'}
+        protocol = self.env['comfort_protocol']
+        protocol.ComfortAMSystemAlarmReport = lambda text: SimpleNamespace(
+            alarm=int(text[2:4], 16), parameter=int(text[4:6], 16),
+            message='Original alarm message', triggered=False,
+        )
+        for report, message in (
+            ('AM080B', 'Security Off, Alex'),
+            ('AM090B', 'System Armed, Alex'),
+            ('AM080C', 'Security Off, User 12'),
+        ):
+            with self.subTest(report=report), self.assertLogs('test.login', level='INFO') as logs:
+                self.bridge.handle_serial_line('\x03' + report)
+                self.assertIn(message, logs.output[0])
+                self.bridge.publish.assert_called_with('message', message, qos=2, retain=True)
+                self.bridge.alarm_log.add.assert_called_with(message, level='MSG')
+
     def test_login_waits_for_ack_and_rejection_reaches_both_logs(self):
         b = self.bridge
         b.login()

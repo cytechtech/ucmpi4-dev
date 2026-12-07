@@ -76,7 +76,7 @@ class AlarmPollingTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 self.bridge._alarm_snapshot_due = 9999
                 self.env['comfort_protocol'] = SimpleNamespace(**{
-                    'ComfortAMSystemAlarmReport': lambda _: SimpleNamespace(triggered=False, message='event'),
+                    'ComfortAMSystemAlarmReport': lambda _: SimpleNamespace(alarm=3, triggered=False, message='event'),
                     'ComfortARSystemAlarmReport': lambda _: SimpleNamespace(message='restore')})
                 self.bridge.publish_alarm_message = Mock()
                 self.env['handle_serial_line'](self.bridge, '\x03' + kind + '0301')

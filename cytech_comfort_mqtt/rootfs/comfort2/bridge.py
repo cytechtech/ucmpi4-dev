@@ -3521,7 +3521,12 @@ class Comfort2(mqtt.Client):
             amMsg = comfort_protocol.ComfortAMSystemAlarmReport(line[1:])
             self.alarm_status.event(amMsg)
             self._alarm_snapshot_due = 0.0
-            self.publish_alarm_message(amMsg.message, retain=True)
+            message = amMsg.message
+            if amMsg.alarm in (8, 9):
+                action = "Security Off" if amMsg.alarm == 8 else "System Armed"
+                message = f"{action}, {self.comfort_user_label(amMsg.parameter)}"
+                logger.info("%s", message)
+            self.publish_alarm_message(message, retain=True)
             if amMsg.triggered:
                 self.publish(settings.ALARMSTATETOPIC, "triggered", qos=2, retain=False)
                 self.publish_alarm_message("triggered", retain=False)
