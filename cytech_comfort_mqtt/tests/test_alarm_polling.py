@@ -26,6 +26,7 @@ class AlarmPollingTests(unittest.TestCase):
              home_control=Mock(),
              alarm_status=Mock(), _alarm_last_report=1000.0, _alarm_snapshot_due=0.0,
              comfort_user_label=Mock(return_value='User 1'),
+             _recovering_failed_disarm=False,
              serial_queue=Queue(), _line_pattern=re.compile(r'(\x03[^\r]+)'),
              handle_serial_line=Mock(), publish=Mock(), setdatetime=Mock(), readcurrentstate=Mock())
 

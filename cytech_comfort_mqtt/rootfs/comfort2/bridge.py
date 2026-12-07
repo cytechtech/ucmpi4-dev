@@ -486,6 +486,8 @@ class Comfort2(mqtt.Client):
         self._login_deadline = None
         self._login_retry_at = None
         self._login_error = None
+        self._disarm_response_due = 0.0
+        self._recovering_failed_disarm = False
         if mqtt_username:
             self.username_pw_set(mqtt_username, mqtt_password)
         else:
@@ -734,7 +736,12 @@ class Comfort2(mqtt.Client):
                             self.alarm_log.add("Disarm rejected: PIN must contain only digits", level="WARN")
                         return
 
-                    self.serial.write(("\x03m!00" + pin_entered + "\r").encode())
+                    self._disarm_response_due = time.monotonic() + 5
+                    try:
+                        self.serial.write(("\x03m!00" + pin_entered + "\r").encode())
+                    except (serial.SerialException, OSError):
+                        self._disarm_response_due = 0.0
+                        raise
                     settings.SAVEDTIME = datetime.now()
                     self.publish(settings.ALARMSTATETOPIC, "disarming", qos=2, retain=False)
 
@@ -3042,6 +3049,11 @@ class Comfort2(mqtt.Client):
 
                         if self._login_pending and time.monotonic() >= self._login_deadline:
                             logger.warning("Comfort did not acknowledge serial login; reopening the serial connection")
+                            if self._recovering_failed_disarm:
+                                message = "Comfort Bridge reconnect failed (no login response)"
+                                if self._login_error != message:
+                                    self._login_error = message
+                                    self.publish_alarm_message(message)
                             break
 
                         time.sleep(0.01)
@@ -3053,6 +3065,7 @@ class Comfort2(mqtt.Client):
 
                     self.alarm_status.heartbeat(False)
                     self._login_retry_at = None
+                    self._disarm_response_due = 0.0
                     self.serial_running = False
                     if reader is not None:
                         reader.join()
@@ -3198,6 +3211,8 @@ class Comfort2(mqtt.Client):
             luMsg = comfort_protocol.ComfortLUUserLoggedIn(line[1:])
             if luMsg.user != 0:
                 login_error = getattr(self, "_login_error", None)
+                recovered_disarm = self._recovering_failed_disarm
+                self._recovering_failed_disarm = False
                 self._login_pending = False
                 self._login_retry_at = None
                 self._login_error = None
@@ -3214,7 +3229,7 @@ class Comfort2(mqtt.Client):
                 self._alarm_snapshot_due = 0.0
 
                 self.publish(settings.ALARMCONNECTEDTOPIC, 1, qos=2, retain=True)
-                if login_error:
+                if login_error and not recovered_disarm:
                     self.publish_alarm_message("Comfort login successful")
                 time.sleep(0.01)
 
@@ -3227,10 +3242,15 @@ class Comfort2(mqtt.Client):
                     logger.debug("Login - reading current state from Comfort...")
                     self.readcurrentstate()
                     settings.FIRST_LOGIN = False
+                if recovered_disarm:
+                    logger.info("Comfort Bridge reconnected")
+                    self.publish_alarm_message("Comfort Bridge reconnected")
 
             else:
                 rejected = getattr(self, "_login_pending", False)
                 self._login_pending = False
+                failed_disarm = self.connected and time.monotonic() < self._disarm_response_due
+                self._disarm_response_due = 0.0
                 # Recover an established session. A rejected startup PIN needs
                 # a configuration change, so it must not start a retry cycle.
                 if self.connected:
@@ -3247,8 +3267,15 @@ class Comfort2(mqtt.Client):
                         "Comfort login rejected - check Comfort user code "
                         "(comfort_login_id) in add-on configuration"
                     )
+                    if self._recovering_failed_disarm:
+                        self._login_error = f"Comfort Bridge reconnect failed: {self._login_error}"
                     logger.error(self._login_error)
                     self.publish_alarm_message(self._login_error)
+                elif failed_disarm:
+                    self._recovering_failed_disarm = True
+                    message = "Failed Disarm (Comfort Bridge reconnecting)"
+                    logger.warning(message)
+                    self.publish_alarm_message(message)
                 elif not getattr(self, "_login_error", None):
                     logger.warning("Comfort session logged out (LU00)")
                     self.publish_alarm_message("Comfort session logged out (LU00)")
@@ -3384,6 +3411,8 @@ class Comfort2(mqtt.Client):
         # --- MODE ---
         elif line[1:3] == "M?" or line[1:3] == "MD":
             mMsg = comfort_protocol.ComfortM_SecurityModeReport(line[1:])
+            if line[1:3] == "MD" and mMsg.mode == 0:
+                self._disarm_response_due = 0.0
             self.publish(settings.ALARMSTATETOPIC, mMsg.modename, qos=2, retain=True)
             self.publish(settings.ALARMMODETOPIC, mMsg.mode, qos=2, retain=True)
             self.entryexitdelay = 0
@@ -3523,6 +3552,8 @@ class Comfort2(mqtt.Client):
             self._alarm_snapshot_due = 0.0
             message = amMsg.message
             if amMsg.alarm in (8, 9):
+                if amMsg.alarm == 8:
+                    self._disarm_response_due = 0.0
                 action = "Security Off" if amMsg.alarm == 8 else "System Armed"
                 message = f"{action}, {self.comfort_user_label(amMsg.parameter)}"
                 logger.info("%s", message)

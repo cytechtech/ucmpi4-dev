@@ -49,6 +49,8 @@ def load_bridge():
     bridge._login_pending = False
     bridge._login_retry_at = None
     bridge._login_error = None
+    bridge._disarm_response_due = 0.0
+    bridge._recovering_failed_disarm = False
     return bridge, env
 
 
@@ -195,6 +197,37 @@ class LoginReportingTests(unittest.TestCase):
         b.serial.write.assert_called_once_with(b'\x03m!000123\r')
         self.assertNotIn('0123', str(logs.output))
         b.alarm_log.add.assert_called_with('DISARM', level='CMD')
+
+    def test_failed_disarm_reports_reconnect_failure_then_success(self):
+        b = self.bridge
+        b.connected = True
+        b.on_message(None, None, SimpleNamespace(topic='command', payload=b'DISARM 0123', retain=False))
+        with self.assertLogs('test.login', level='WARNING') as logs:
+            b.handle_serial_line('\x03LU00')
+        message = 'Failed Disarm (Comfort Bridge reconnecting)'
+        self.assertIn(message, logs.output[0])
+        b.publish.assert_any_call('message', message, qos=2, retain=True)
+        self.env['time'].monotonic.return_value = 103
+        b.retry_login_if_due()
+        with self.assertLogs('test.login', level='ERROR'):
+            b.handle_serial_line('\x03LU00')
+        self.assertIn('Comfort Bridge reconnect failed', b._login_error)
+        b.publish.assert_any_call('message', b._login_error, qos=2, retain=True)
+        self.env['time'].monotonic.return_value = 113
+        b.retry_login_if_due()
+        b.handle_serial_line('\x03LU01')
+        b.publish.assert_any_call('message', 'Comfort Bridge reconnected', qos=2, retain=True)
+        b.alarm_log.add.assert_called_with('Comfort Bridge reconnected', level='MSG')
+        self.assertFalse(b._recovering_failed_disarm)
+
+    def test_expired_disarm_request_does_not_label_an_unrelated_logout(self):
+        b = self.bridge
+        b.connected = True
+        b.on_message(None, None, SimpleNamespace(topic='command', payload=b'DISARM 0123', retain=False))
+        self.env['time'].monotonic.return_value = 106
+        b.handle_serial_line('\x03LU00')
+        b.publish.assert_any_call('message', 'Comfort session logged out (LU00)', qos=2, retain=True)
+        self.assertFalse(b._recovering_failed_disarm)
 
     def test_disarm_rejects_missing_pin_and_serial_control_characters(self):
         b = self.bridge
