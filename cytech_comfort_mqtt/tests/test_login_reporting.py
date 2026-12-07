@@ -82,6 +82,14 @@ class LoginReportingTests(unittest.TestCase):
         b.alarm_log.add.assert_called_with(b._login_error, level='MSG')
         b.alarm_status.heartbeat.assert_called_with(False)
         self.assertFalse(b.connected)
+        self.assertFalse(b._login_pending)
+        self.assertIsNone(b._login_retry_at)
+
+        # A duplicate logout and elapsed retry intervals must not restart login.
+        b.handle_serial_line('\x03LU00')
+        self.env['time'].monotonic.return_value = 120
+        b.retry_login_if_due()
+        b.serial.write.assert_called_once_with(b'\x03LI987654\r')
 
     def test_unsolicited_logout_is_not_reported_as_wrong_code(self):
         b = self.bridge

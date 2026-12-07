@@ -3231,9 +3231,11 @@ class Comfort2(mqtt.Client):
             else:
                 rejected = getattr(self, "_login_pending", False)
                 self._login_pending = False
-                if self._login_retry_at is None:
+                # Recover an established session. A rejected startup PIN needs
+                # a configuration change, so it must not start a retry cycle.
+                if self.connected:
                     self._login_retry_at = time.monotonic() + 3
-                elif rejected:
+                elif rejected and self._login_retry_at is not None:
                     self._login_retry_at = time.monotonic() + settings.RETRY.total_seconds()
                 self.connected = False
                 settings.FIRST_LOGIN = True

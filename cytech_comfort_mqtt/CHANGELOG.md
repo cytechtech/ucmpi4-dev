@@ -1,3 +1,12 @@
+## [1.1.1] 2026-12-07
+
+### Changed
+- Allows disarm by other users.
+
+### Fixed
+- Logs back into Comfort following a disarm attempt using an invalid pin.
+
+
 ## [1.1.0] 2026-11-22
 
 ### Added
