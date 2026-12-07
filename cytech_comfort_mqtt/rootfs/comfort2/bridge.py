@@ -483,6 +483,8 @@ class Comfort2(mqtt.Client):
         self.comfort_pincode = comfort_pincode
         self.connected = False
         self._login_pending = False
+        self._login_deadline = None
+        self._login_retry_at = None
         self._login_error = None
         if mqtt_username:
             self.username_pw_set(mqtt_username, mqtt_password)
@@ -720,27 +722,19 @@ class Comfort2(mqtt.Client):
                     self.serial.write("\x03KD1A\r".encode())                           #Send '#' key code (KD1A)
                     settings.SAVEDTIME = datetime.now()
                 elif msgstr == "DISARM":
-                    expected_pin = (self.comfort_pincode or "").strip()
-
-                    # Require PIN entry from UI
                     if not pin_entered:
                         logger.warning("Disarm rejected: PIN required")
                         if hasattr(self, "alarm_log"):
                             self.alarm_log.add("Disarm rejected: PIN required", level="WARN")
-                        # Optional: publish a message topic you already have
-                        # self.publish(settings.ALARMMESSAGETOPIC, "PIN required", qos=2, retain=False)
                         return
 
-                    if pin_entered != expected_pin:
-                        logger.warning("Disarm rejected: invalid PIN")
+                    if not pin_entered.isascii() or not pin_entered.isdecimal():
+                        logger.warning("Disarm rejected: PIN must contain only digits")
                         if hasattr(self, "alarm_log"):
-                            self.alarm_log.add("Disarm rejected: invalid PIN", level="WARN")
-                        # Optional:
-                        # self.publish(settings.ALARMMESSAGETOPIC, "Invalid PIN", qos=2, retain=False)
+                            self.alarm_log.add("Disarm rejected: PIN must contain only digits", level="WARN")
                         return
 
-                    # OK: disarm (you can use expected_pin or pin_entered; expected_pin is fine)
-                    self.serial.write(("\x03m!00" + expected_pin + "\r").encode())
+                    self.serial.write(("\x03m!00" + pin_entered + "\r").encode())
                     settings.SAVEDTIME = datetime.now()
                     self.publish(settings.ALARMSTATETOPIC, "disarming", qos=2, retain=False)
 
@@ -1144,12 +1138,28 @@ class Comfort2(mqtt.Client):
 
         self.connected = False
         self._login_pending = True
+        self._login_deadline = time.monotonic() + settings.RETRY.total_seconds()
         settings.COMFORTCONNECTED = False
         self.serial.write(("\x03LI"+self.comfort_pincode+"\r").encode())
         if settings.BROKERCONNECTED:
             self.publish(settings.ALARMCONNECTEDTOPIC, 0, qos=2, retain=True)
         settings.SAVEDTIME = datetime.now()
 
+    def retry_login_if_due(self):
+        if (
+            settings.RUN
+            and self.serial_running
+            and not settings.PASSTHROUGH_ACTIVE
+            and not (passthrough_requested and passthrough_server is not None
+                     and passthrough_server.listening)
+            and self.serial is not None
+            and self.serial.is_open
+            and not self.connected
+            and not self._login_pending
+            and self._login_retry_at is not None
+            and time.monotonic() >= self._login_retry_at
+        ):
+            self.login()
 
 
 
@@ -1756,6 +1766,8 @@ class Comfort2(mqtt.Client):
 
 
     def exit_gracefully(self, signum, frame):
+        settings.RUN = False
+        self._login_retry_at = None
         
         logger.debug("SIGNUM: %s received, Shutting down.", str(signum))
         
@@ -1828,7 +1840,6 @@ class Comfort2(mqtt.Client):
             infot = self.publish(discoverytopic, MQTT_MSG,qos=2,retain=False)
             infot.wait_for_publish()
 
-        settings.RUN = False
         exit(0)
 
 
@@ -3014,7 +3025,6 @@ class Comfort2(mqtt.Client):
                     reader.start()
 
                     self.login()
-                    login_deadline = time.monotonic() + settings.RETRY.total_seconds()
                     settings.SAVEDTIME = datetime.now()
 
                     while settings.RUN and self.serial_running:
@@ -3023,8 +3033,9 @@ class Comfort2(mqtt.Client):
                             reported_mode = "transition"
                             break
                         self.process_serial_queue()
+                        self.retry_login_if_due()
 
-                        if self._login_pending and time.monotonic() >= login_deadline:
+                        if self._login_pending and time.monotonic() >= self._login_deadline:
                             logger.warning("Comfort did not acknowledge serial login; reopening the serial connection")
                             break
 
@@ -3036,6 +3047,7 @@ class Comfort2(mqtt.Client):
                 finally:
 
                     self.alarm_status.heartbeat(False)
+                    self._login_retry_at = None
                     self.serial_running = False
                     if reader is not None:
                         reader.join()
@@ -3063,7 +3075,8 @@ class Comfort2(mqtt.Client):
                         retain=False
                     )
 
-                passthrough_request_changed.wait(settings.RETRY.seconds)
+                if settings.RUN:
+                    passthrough_request_changed.wait(settings.RETRY.seconds)
 
         except KeyboardInterrupt:
             logger.info('Shutting down.')
@@ -3181,6 +3194,7 @@ class Comfort2(mqtt.Client):
             if luMsg.user != 0:
                 login_error = getattr(self, "_login_error", None)
                 self._login_pending = False
+                self._login_retry_at = None
                 self._login_error = None
                 logger.info('Comfort login successful - User %s', (luMsg.user if luMsg.user != 254 else 'Engineer'))
 
@@ -3212,6 +3226,10 @@ class Comfort2(mqtt.Client):
             else:
                 rejected = getattr(self, "_login_pending", False)
                 self._login_pending = False
+                if self._login_retry_at is None:
+                    self._login_retry_at = time.monotonic() + 3
+                elif rejected:
+                    self._login_retry_at = time.monotonic() + settings.RETRY.total_seconds()
                 self.connected = False
                 settings.FIRST_LOGIN = True
                 settings.COMFORTCONNECTED = False

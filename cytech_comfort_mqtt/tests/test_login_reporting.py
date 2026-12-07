@@ -4,7 +4,7 @@ import logging
 import re
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -17,10 +17,12 @@ if not BASE.exists():
 def load_bridge():
     tree = ast.parse((BASE / 'bridge.py').read_text(encoding='utf-8-sig'))
     original = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Comfort2')
-    names = {'login', 'handle_serial_line', 'on_message', 'publish_alarm_message', 'startup_reload_when_ready'}
+    names = {'login', 'retry_login_if_due', 'handle_serial_line', 'on_message',
+             'publish_alarm_message', 'startup_reload_when_ready'}
     nodes = [n for n in original.body if isinstance(n, ast.FunctionDef) and n.name in names]
     cls = ast.ClassDef(name='Bridge', bases=[], keywords=[], body=nodes, decorator_list=[])
     settings = SimpleNamespace(BROKERCONNECTED=True, COMFORTCONNECTED=False, FIRST_LOGIN=True,
+        RUN=True, PASSTHROUGH_ACTIVE=False, RETRY=timedelta(seconds=10),
         ALARMCONNECTEDTOPIC='connected', ALARMCOMMANDTOPIC='command', ALARMAVAILABLETOPIC='available',
         ALARMLWTTOPIC='lwt', REFRESHTOPIC='refresh', ALARMMESSAGETOPIC='message',
         ALARMLOGCLEARTOPIC='clear', RELOADTOPIC='reload', DOMAIN='comfort',
@@ -28,6 +30,7 @@ def load_bridge():
     env = {'settings': settings, 'logger': logging.getLogger('test.login'),
            'time': SimpleNamespace(sleep=Mock(), monotonic=Mock(return_value=100)),
            'threading': SimpleNamespace(Timer=Mock()), 'datetime': datetime,
+           'passthrough_requested': False, 'passthrough_server': None,
            'comfort_protocol': SimpleNamespace(ComfortLUUserLoggedIn=lambda text: SimpleNamespace(user=int(text[2:4],16)))}
     exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), 'bridge.py', 'exec'), env)
     bridge = env['Bridge']()
@@ -36,12 +39,14 @@ def load_bridge():
     bridge.alarm_status = Mock()
     bridge.home_control = Mock()
     bridge.serial = Mock()
+    bridge.serial_running = True
     bridge.setdatetime = Mock()
     bridge.readcurrentstate = Mock()
     bridge._handle_reload_request = Mock()
     bridge.comfort_pincode = '987654'
     bridge.connected = False
     bridge._login_pending = False
+    bridge._login_retry_at = None
     bridge._login_error = None
     return bridge, env
 
@@ -98,6 +103,42 @@ class LoginReportingTests(unittest.TestCase):
         self.assertFalse(any(call.args[0] == 'command' for call in b.publish.call_args_list))
         b.readcurrentstate.assert_called_once()
 
+    def test_logout_retries_then_waits_ten_seconds_after_rejection(self):
+        b = self.bridge
+        clock = self.env['time'].monotonic
+        b.connected = True
+        b.handle_serial_line('\x03LU00')
+        clock.return_value = 102
+        b.retry_login_if_due()
+        b.serial.write.assert_not_called()
+
+        clock.return_value = 103
+        b.retry_login_if_due()
+        b.retry_login_if_due()
+        b.serial.write.assert_called_once_with(b'\x03LI987654\r')
+
+        b.handle_serial_line('\x03LU00')
+        clock.return_value = 112
+        b.retry_login_if_due()
+        self.assertEqual(b.serial.write.call_count, 1)
+        clock.return_value = 113
+        b.retry_login_if_due()
+        self.assertEqual(b.serial.write.call_count, 2)
+        b.handle_serial_line('\x03LU01')
+        self.assertIsNone(b._login_retry_at)
+        b.readcurrentstate.assert_called_once()
+
+    def test_due_retry_is_skipped_during_shutdown_and_passthrough(self):
+        b = self.bridge
+        b._login_retry_at = 99
+        self.env['settings'].RUN = False
+        b.retry_login_if_due()
+        self.env['settings'].RUN = True
+        self.env['passthrough_requested'] = True
+        self.env['passthrough_server'] = SimpleNamespace(listening=True)
+        b.retry_login_if_due()
+        b.serial.write.assert_not_called()
+
     def test_retained_commands_are_ignored_before_logging_or_execution(self):
         b = self.bridge
         b.connected = True
@@ -112,10 +153,17 @@ class LoginReportingTests(unittest.TestCase):
         b = self.bridge
         b.connected = True
         with self.assertLogs('test.login', level='DEBUG') as logs:
-            b.on_message(None, None, SimpleNamespace(topic='command', payload=b'DISARM 987654', retain=False))
-        b.serial.write.assert_called_once_with(b'\x03m!00987654\r')
-        self.assertNotIn('987654', str(logs.output))
+            b.on_message(None, None, SimpleNamespace(topic='command', payload=b'DISARM 0123', retain=False))
+        b.serial.write.assert_called_once_with(b'\x03m!000123\r')
+        self.assertNotIn('0123', str(logs.output))
         b.alarm_log.add.assert_called_with('DISARM', level='CMD')
+
+    def test_disarm_rejects_missing_pin_and_serial_control_characters(self):
+        b = self.bridge
+        b.connected = True
+        for payload in (b'DISARM', b'DISARM 0123\r\x03LI1234'):
+            b.on_message(None, None, SimpleNamespace(topic='command', payload=payload, retain=False))
+        b.serial.write.assert_not_called()
 
     def test_startup_warning_is_throttled_and_actionable(self):
         b = self.bridge
