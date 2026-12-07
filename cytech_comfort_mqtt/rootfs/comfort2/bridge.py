@@ -1069,6 +1069,11 @@ class Comfort2(mqtt.Client):
         if self.entryexitdelay >= 0:
             threading.Timer(1, self.entryexit_timer).start()
 
+    def comfort_user_label(self, user):
+        if user == 254:
+            return "Engineer"
+        return settings.user_properties.get(str(user)) or f"User {user}"
+
     def publish_alarm_message(self, text, *, retain=True, qos=2, also_log=True):
         self.publish(settings.ALARMMESSAGETOPIC, text, qos=qos, retain=retain)
         if also_log and hasattr(self, "alarm_log"):
@@ -3196,7 +3201,7 @@ class Comfort2(mqtt.Client):
                 self._login_pending = False
                 self._login_retry_at = None
                 self._login_error = None
-                logger.info('Comfort login successful - User %s', (luMsg.user if luMsg.user != 254 else 'Engineer'))
+                logger.info("Comfort login successful - %s", self.comfort_user_label(luMsg.user))
 
                 if settings.BROKERCONNECTED:
                     time.sleep(1)
@@ -3354,7 +3359,8 @@ class Comfort2(mqtt.Client):
         elif line[1:3] == "LR":
             luMsg = comfort_protocol.ComfortLUUserLoggedIn(line[1:])
             if luMsg.user != 0:
-                message_topic = f"Comfort {luMsg.method} Login - {f'User {luMsg.user}' if luMsg.user != 254 else 'Engineer'}"
+                message_topic = f"Comfort {luMsg.method} Login - {self.comfort_user_label(luMsg.user)}"
+                logger.info("%s", message_topic)
                 self.publish_alarm_message(message_topic, retain=False)
 
         # --- BULK ZONES ---

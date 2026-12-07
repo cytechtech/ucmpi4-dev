@@ -18,7 +18,7 @@ def load_bridge():
     tree = ast.parse((BASE / 'bridge.py').read_text(encoding='utf-8-sig'))
     original = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Comfort2')
     names = {'login', 'retry_login_if_due', 'handle_serial_line', 'on_message',
-             'publish_alarm_message', 'startup_reload_when_ready'}
+             'publish_alarm_message', 'startup_reload_when_ready', 'comfort_user_label'}
     nodes = [n for n in original.body if isinstance(n, ast.FunctionDef) and n.name in names]
     cls = ast.ClassDef(name='Bridge', bases=[], keywords=[], body=nodes, decorator_list=[])
     settings = SimpleNamespace(BROKERCONNECTED=True, COMFORTCONNECTED=False, FIRST_LOGIN=True,
@@ -26,12 +26,13 @@ def load_bridge():
         ALARMCONNECTEDTOPIC='connected', ALARMCOMMANDTOPIC='command', ALARMAVAILABLETOPIC='available',
         ALARMLWTTOPIC='lwt', REFRESHTOPIC='refresh', ALARMMESSAGETOPIC='message',
         ALARMLOGCLEARTOPIC='clear', RELOADTOPIC='reload', DOMAIN='comfort',
-        ALARMSTATETOPIC='state', MQTT_DEVICE_COMFORT=None)
+        ALARMSTATETOPIC='state', MQTT_DEVICE_COMFORT=None, user_properties={})
     env = {'settings': settings, 'logger': logging.getLogger('test.login'),
            'time': SimpleNamespace(sleep=Mock(), monotonic=Mock(return_value=100)),
            'threading': SimpleNamespace(Timer=Mock()), 'datetime': datetime,
            'passthrough_requested': False, 'passthrough_server': None,
-           'comfort_protocol': SimpleNamespace(ComfortLUUserLoggedIn=lambda text: SimpleNamespace(user=int(text[2:4],16)))}
+           'comfort_protocol': SimpleNamespace(ComfortLUUserLoggedIn=lambda text: SimpleNamespace(
+               user=int(text[2:4], 16), method='Keypad 1'))}
     exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), 'bridge.py', 'exec'), env)
     bridge = env['Bridge']()
     bridge.publish = Mock()
@@ -54,6 +55,17 @@ def load_bridge():
 class LoginReportingTests(unittest.TestCase):
     def setUp(self):
         self.bridge, self.env = load_bridge()
+
+    def test_keypad_login_uses_cclx_name_in_ui_and_logs(self):
+        self.env['settings'].user_properties = {'11': 'Alex'}
+        with self.assertLogs('test.login', level='INFO') as logs:
+            self.bridge.handle_serial_line('\x03LR0B41')
+        message = 'Comfort Keypad 1 Login - Alex'
+        self.assertIn(message, logs.output[0])
+        self.bridge.publish.assert_called_once_with('message', message, qos=2, retain=False)
+        self.bridge.alarm_log.add.assert_called_once_with(message, level='MSG')
+        self.assertEqual(self.bridge.comfort_user_label(12), 'User 12')
+        self.assertEqual(self.bridge.comfort_user_label(254), 'Engineer')
 
     def test_login_waits_for_ack_and_rejection_reaches_both_logs(self):
         b = self.bridge

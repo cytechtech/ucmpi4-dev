@@ -353,23 +353,18 @@ def parse_cclx(
         name = user.attrib.get("Name")[:16] if user.attrib.get("Name") else ""
         number = user.attrib.get("Number")[:3] if user.attrib.get("Number") else ""
 
-        if check_index_number(number, 1024):
-            result.flags.usermap = True
-        else:
-            number = ""
+        if not check_index_number(number, 1024):
             logger.error("Invalid User Number detected in '%s'.", str(file))
-            result.flags.usermap = False
-            break
+            continue
 
-        if check_zone_name(name):
-            result.flags.usermap = True
-        else:
-            name = ""
+        if not name.strip():
+            continue
+        if not check_zone_name(name):
             logger.error("Invalid User Name detected in '%s'.", str(file))
-            result.flags.usermap = False
-            break
+            continue
 
-        result.user_properties[number] = name
+        result.user_properties[str(int(number))] = name
+    result.flags.usermap = bool(result.user_properties)
 
     # Mirrors end-of-method behaviour
     device_properties["uid"] = None
